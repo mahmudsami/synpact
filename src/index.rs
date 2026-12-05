@@ -8,28 +8,42 @@ use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 
 pub(crate) struct GIndex {
-    /// levels[0] = L0 raw-syncmer entries (k-mer NT-hash, built sequentially).
-    /// levels[1] = L1 block entries, levels[2] = L2, …
-    /// Each level is stored struct-of-arrays (SoA): three parallel arrays sorted
-    /// jointly by hash.  This is 13 bytes/entry (vs 16 for the AoS `(u64,u8,u32)`
-    /// which pads to 16), an 18.75% memory saving, and — more importantly — the
-    /// lookup touches only the contiguous `hashes` array (8 B/entry
-    /// scanned instead of 16), roughly halving cache pressure during lookup.
-    pub(crate) levels:    Vec<Level>,
-    pub(crate) chr_names: Vec<String>,
+    /// levels[0] = unused placeholder, levels[1] = L1 block entries, levels[2] = L2, …
+    pub(crate) levels:     Vec<Level>,
+    pub(crate) chr_names:  Vec<String>,
+    /// Where each chromosome starts in the concatenated genome (file order).
+    /// An entry stores a genome-wide position; its chromosome is found here.
+    pub(crate) chr_starts: Vec<u64>,
+    /// Bits of an entry word holding the genome-wide position.
+    pub(crate) pos_bits:   u32,
+    /// `chr_lut[i]`: the chromosome holding genome-wide position `i << LUT_SHIFT`.
+    pub(crate) chr_lut:    Vec<u32>,
 }
 
-/// One hierarchy level, struct-of-arrays.  `hashes` is sorted ascending; the
-/// other two arrays are permuted in lockstep so index i refers to one entry.
+/// Genome-wide positions per `chr_lut` block (1 Mbp: ≈ 8k entries for 7 Gbp).
+const LUT_SHIFT: u32 = 20;
+
+/// Build `chr_lut` for chromosomes starting at `starts`.
+fn chr_lut(starts: &[u64], pos_bits: u32) -> Vec<u32> {
+    (0..=((1u64 << pos_bits) - 1) >> LUT_SHIFT)
+        .map(|i| (starts.partition_point(|&s| s <= i << LUT_SHIFT).max(1) - 1) as u32)
+        .collect()
+}
+
+/// One hierarchy level: every entry is one u64 word, sorted ascending.
+///
+/// A word is `hash bits | genome-wide position`. The bucket number (the top
+/// `64 − shift` hash bits) is implied by the bucket an entry sits in, so the word
+/// keeps the next `64 − pos_bits` hash bits above the position. A hash is still
+/// told apart by bucket + stored bits (≥ 49 bits on a 7 Gbp genome), and a
+/// lookup hit reads one array: one cache line instead of three (hash, chr, pos).
+/// 8 bytes/entry instead of 13.
 pub(crate) struct Level {
-    pub(crate) hashes: Vec<u64>,
-    pub(crate) chrs:   Vec<u8>,
-    pub(crate) poss:   Vec<u32>,
+    pub(crate) words: Vec<u64>,
     /// Bucket table over the top bits of the hash (as in strobealign): the
     /// entries of bucket `b` are `buckets[b].start..buckets[b + 1].start`, so a
-    /// lookup reads one table entry and searches a few hashes instead of
-    /// binary-searching the whole level. Built at load time; not stored in the
-    /// index file.
+    /// lookup reads one table entry and searches a few words instead of
+    /// binary-searching the whole level.
     pub(crate) buckets: Vec<Bucket>,
     pub(crate) shift:   u32,
 }
@@ -40,10 +54,10 @@ pub(crate) struct Level {
 /// Most lookups miss: every block of the wrong strand, and nearly every L5/L6
 /// block (a 1–2.5 kb block rarely survives 0.3% error unchanged); on CHM13 HiFi
 /// reads ~87% of lookups find nothing. Without the filter a miss costs two
-/// dependent cache misses — the table entry, then the bucket's hashes — on an
+/// dependent cache misses — the table entry, then the bucket's words — on an
 /// index far larger than the caches. The filter sits in the table entry that
 /// must be read anyway, so all but ~8% of misses are settled by that one load
-/// and never touch `hashes`. (2 bits per hash: ~9% get through, slightly slower.
+/// and never touch `words`. (2 bits per hash: ~9% get through, slightly slower.
 /// A sparser table — ≈ 2–4 entries per bucket — lets fewer through and is a
 /// little faster still, but doubles the table to ~116 MB on CHM13.)
 #[derive(Clone, Copy, Default)]
@@ -53,60 +67,58 @@ pub(crate) struct Bucket {
     pub(crate) filter: u32,
 }
 
+/// Number of bucket bits for a level of `n` entries (≈ 4–8 entries per bucket).
+fn bucket_bits(n: usize) -> u32 {
+    (usize::BITS - n.leading_zeros()).saturating_sub(3).max(1)
+}
+
 impl Level {
-    #[inline] pub(crate) fn len(&self) -> usize { self.hashes.len() }
+    #[inline] pub(crate) fn len(&self) -> usize { self.words.len() }
 
-    /// Wrap sorted SoA arrays and build the bucket table (≈ 4–8 entries per bucket).
-    pub(crate) fn new(hashes: Vec<u64>, chrs: Vec<u8>, poss: Vec<u32>) -> Self {
-        assert!(hashes.len() <= u32::MAX as usize, "index level has more than 2^32 entries");
-        let bits = (usize::BITS - hashes.len().leading_zeros()).saturating_sub(3).max(1);
-        let shift = 64 - bits;
-        let mut buckets = vec![Bucket::default(); (1usize << bits) + 1];
-        for &h in &hashes {
-            let b = (h >> shift) as usize;
-            buckets[b + 1].start += 1;
-            buckets[b].filter |= filter_bits(h, shift);
-        }
-        for b in 1..buckets.len() { buckets[b].start += buckets[b - 1].start; }
-        Level { hashes, chrs, poss, buckets, shift }
-    }
-
-    /// The range of bucket `b` in the entry arrays, or None if the filter rules
-    /// out `h` (which must lie in bucket `b`).
+    /// The range of bucket `b` in `words`, or None if the filter rules out the
+    /// hash whose bits below the bucket number are `r` (`h << (64 − shift)`).
     #[inline]
-    fn bucket_range(&self, b: usize, h: u64) -> Option<std::ops::Range<usize>> {
-        let f = filter_bits(h, self.shift);
+    fn bucket_range(&self, b: usize, r: u64) -> Option<std::ops::Range<usize>> {
+        let f = filter_bits(r);
         if self.buckets[b].filter & f != f { return None; }
         Some(self.buckets[b].start as usize..self.buckets[b + 1].start as usize)
     }
 
-    /// Build a SoA level from an AoS entry vector (used during index build).
-    /// The split runs in parallel over fixed-size chunks (pure copy, so the
-    /// result does not depend on the thread count).
-    pub(crate) fn from_aos(entries: Vec<(u64, u8, u32)>) -> Self {
-        const CHUNK: usize = 1 << 16;
-        let n = entries.len();
-        let mut hashes = vec![0u64; n];
-        let mut chrs   = vec![0u8;  n];
-        let mut poss   = vec![0u32; n];
-        hashes.par_chunks_mut(CHUNK).zip(chrs.par_chunks_mut(CHUNK)).zip(poss.par_chunks_mut(CHUNK))
-            .zip(entries.par_chunks(CHUNK))
-            .for_each(|(((h, c), p), e)| {
-                for (i, &(eh, ec, ep)) in e.iter().enumerate() {
-                    h[i] = eh; c[i] = ec; p[i] = ep;
-                }
-            });
+    /// Pack sorted (hash, chr, pos) build entries into words and build the
+    /// bucket table.
+    pub(crate) fn from_aos(entries: Vec<(u64, u32, u32)>, chr_starts: &[u64], pos_bits: u32) -> Self {
+        assert!(entries.len() <= u32::MAX as usize, "index level has more than 2^32 entries");
+        let bits = bucket_bits(entries.len());
+        let shift = 64 - bits;
+        let hi = !((1u64 << pos_bits) - 1);
+        let mut buckets = vec![Bucket::default(); (1usize << bits) + 1];
+        for &(h, _, _) in &entries {
+            let b = (h >> shift) as usize;
+            buckets[b + 1].start += 1;
+            buckets[b].filter |= filter_bits(h << bits);
+        }
+        for b in 1..buckets.len() { buckets[b].start += buckets[b - 1].start; }
+
+        let mut words: Vec<u64> = entries.par_iter()
+            .map(|&(h, c, p)| ((h << bits) & hi) | (chr_starts[c as usize] + p as u64))
+            .collect();
         drop(entries);
-        Level::new(hashes, chrs, poss)
+        // Distinct hashes whose stored bits coincide are now adjacent but may be
+        // out of position order: restore word order within each bucket.
+        for b in 0..buckets.len() - 1 {
+            let s = &mut words[buckets[b].start as usize..buckets[b + 1].start as usize];
+            if !s.is_sorted() { s.sort_unstable(); }
+        }
+        Level { words, buckets, shift }
     }
 }
 
-/// The three Bloom-filter bits of `h` in its bucket's filter, from three 5-bit
-/// fields of the hash bits just below the bucket number (`h >> shift`), which
-/// are as uniform as the bucket number itself.
+/// The three Bloom-filter bits of a hash in its bucket's filter, from three
+/// 5-bit fields of the hash bits just below the bucket number, which are as
+/// uniform as the bucket number itself. `r` is the hash shifted left past the
+/// bucket number.
 #[inline]
-fn filter_bits(h: u64, shift: u32) -> u32 {
-    let r = h << (64 - shift);  // drop the bucket bits (1 ≤ 64 − shift < 64)
+fn filter_bits(r: u64) -> u32 {
     (1u32 << (r >> 59)) | (1u32 << ((r >> 54) & 31)) | (1u32 << ((r >> 49) & 31))
 }
 
@@ -131,18 +143,28 @@ fn prefetch<T>(p: *const T) {
     let _ = p;
 }
 
-/// A view over the matching (chr, pos) entries for a looked-up hash.
+/// A view over the entry words matching a looked-up hash.
 pub(crate) struct Hits<'a> {
-    pub(crate) chrs: &'a [u8],
-    pub(crate) poss: &'a [u32],
+    words: &'a [u64],
+    index: &'a GIndex,
 }
 
 impl<'a> Hits<'a> {
-    #[inline] pub(crate) fn is_empty(&self) -> bool { self.chrs.is_empty() }
-    /// Iterate (chr_id, genome_pos) pairs.
+    #[inline] pub(crate) fn is_empty(&self) -> bool { self.words.is_empty() }
+    /// Iterate (chr_id, chromosome position) pairs.
     #[inline]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u8, u32)> + '_ {
-        self.chrs.iter().copied().zip(self.poss.iter().copied())
+        let GIndex { chr_starts, chr_lut, pos_bits, .. } = self.index;
+        let pos_mask = (1u64 << pos_bits) - 1;
+        self.words.iter().map(move |&w| {
+            let g = w & pos_mask;
+            // The chromosome at the start of g's LUT block, then forward past any
+            // chromosome that starts within the block (usually none).
+            let mut c = chr_lut[(g >> LUT_SHIFT) as usize] as usize;
+            while chr_starts.get(c + 1).is_some_and(|&s| s <= g) { c += 1; }
+            // chr ids are u8 downstream (> 256 chromosomes wrap, as before).
+            (c as u8, (g - chr_starts[c]) as u32)
+        })
     }
 }
 
@@ -160,17 +182,14 @@ impl GIndex {
     }
 
     /// Second prefetch stage, once the bucket entry has (mostly) arrived: if the
-    /// bucket's filter admits h, start loading the bucket's first hash and the
-    /// matching chr/pos entries (a hit range nearly always begins in the
-    /// bucket's first line of each array).
+    /// bucket's filter admits h, start loading the bucket's first word (a hit
+    /// range nearly always begins in the bucket's first line).
     #[inline]
     pub(crate) fn prefetch_entries(&self, level_0idx: usize, h: u64) {
         if let Some(lvl) = self.levels.get(level_0idx) {
-            if let Some(r) = lvl.bucket_range((h >> lvl.shift) as usize, h) {
+            if let Some(r) = lvl.bucket_range((h >> lvl.shift) as usize, h << (64 - lvl.shift)) {
                 // Pointer arithmetic only (never dereferenced here); r.start ≤ len.
-                prefetch(lvl.hashes.as_ptr().wrapping_add(r.start));
-                prefetch(lvl.chrs.as_ptr().wrapping_add(r.start));
-                prefetch(lvl.poss.as_ptr().wrapping_add(r.start));
+                prefetch(lvl.words.as_ptr().wrapping_add(r.start));
             }
         }
     }
@@ -180,19 +199,39 @@ impl GIndex {
     /// the hash is too repetitive (occ > max_occ). All entries with hash `h`
     /// lie in bucket `h >> shift`, so only that bucket is searched.
     pub(crate) fn lookup(&self, level_0idx: usize, h: u64, max_occ: usize) -> Hits<'_> {
-        let empty = Hits { chrs: &[], poss: &[] };
+        let pos_mask = (1u64 << self.pos_bits) - 1;
+        let empty = Hits { words: &[], index: self };
         let Some(lvl) = self.levels.get(level_0idx) else { return empty };
-        let Some(r) = lvl.bucket_range((h >> lvl.shift) as usize, h) else { return empty };
-        let start = r.start;
-        let bucket = &lvl.hashes[r];
-        let lo = start + bucket.partition_point(|&x| x < h);
-        let hi = start + bucket.partition_point(|&x| x <= h);
+        let r = h << (64 - lvl.shift);
+        let Some(range) = lvl.bucket_range((h >> lvl.shift) as usize, r) else { return empty };
+        let key = r & !pos_mask;
+        let start = range.start;
+        let bucket = &lvl.words[range];
+        let lo = start + bucket.partition_point(|&x| x < key);
+        let hi = start + bucket.partition_point(|&x| x <= key | pos_mask);
         if hi - lo > max_occ {
             empty
         } else {
-            Hits { chrs: &lvl.chrs[lo..hi], poss: &lvl.poss[lo..hi] }
+            Hits { words: &lvl.words[lo..hi], index: self }
         }
     }
+}
+
+/// Bits needed for a genome-wide position in a genome of `total` bases.
+fn pos_bits_for(total: u64) -> u32 {
+    let bits = (64 - total.saturating_sub(1).leading_zeros()).max(1);
+    // The top 15 word bits feed the bucket filter, and too few stored hash bits
+    // would merge distinct hashes.
+    assert!(bits <= 40, "genome too large ({total} bases) for the packed index");
+    bits
+}
+
+/// Chromosome start offsets (prefix sums of `lens`) and the position width.
+fn chr_layout(lens: &[u64]) -> (Vec<u64>, u32) {
+    let mut starts = Vec::with_capacity(lens.len());
+    let mut total = 0u64;
+    for &l in lens { starts.push(total); total += l; }
+    (starts, pos_bits_for(total))
 }
 
 /// One line of FASTA as read by [`read_fasta_line`].
@@ -383,14 +422,14 @@ fn next_n_or_not(seq: &[u8], from: usize, want_n: bool) -> usize {
 
 /// Extract entries for all N levels from one chromosome (N-split on 'N' runs).
 /// Returns a Vec of N vecs: result[0] = L1 entries, result[1] = L2, …
-pub(crate) fn chr_to_entries_n(chr_id: u8, seq: &[u8], k: usize, s: usize, t: usize, max_levels: usize,
-                    mode: SeedMode) -> Vec<Vec<(u64, u8, u32)>>
+pub(crate) fn chr_to_entries_n(chr_id: u32, seq: &[u8], k: usize, s: usize, t: usize, max_levels: usize,
+                    mode: SeedMode) -> Vec<Vec<(u64, u32, u32)>>
 {
     // per_level slot `li` holds L(li+1). Levels below --min-level are not stored
     // (kept as empty slots so a block's level still indexes its array).
     let min_level = min_lvl();
-    let mut per_level: Vec<Vec<(u64, u8, u32)>> = vec![Vec::new(); max_levels];
-    let flush = |s0: usize, end: usize, per_level: &mut Vec<Vec<(u64, u8, u32)>>| {
+    let mut per_level: Vec<Vec<(u64, u32, u32)>> = vec![Vec::new(); max_levels];
+    let flush = |s0: usize, end: usize, per_level: &mut Vec<Vec<(u64, u32, u32)>>| {
         if end - s0 < k { return; }
         let levels = extract_all_levels(&seq[s0..end], k, s, t, max_levels, mode);
         for (li, entries) in levels.into_iter().enumerate() {
@@ -435,11 +474,18 @@ pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_l
     // Per-level entry accumulators, written by all workers (entries land in
     // arbitrary completion order and are sorted afterwards). Each is a separate
     // mutex so workers appending to different levels never contend.
-    let merged: Vec<Mutex<Vec<(u64, u8, u32)>>> =
+    let merged: Vec<Mutex<Vec<(u64, u32, u32)>>> =
         (0..max_levels).map(|_| Mutex::new(Vec::new())).collect();
 
     // Extract one chromosome's entries and append them to `merged`.
-    let process = |chr_id: u8, seq: Vec<u8>| {
+    // Chromosome lengths by chr_id, for the genome-wide positions.
+    let lens: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let process = |chr_id: u32, seq: Vec<u8>| {
+        {
+            let mut l = lens.lock().unwrap();
+            if l.len() <= chr_id as usize { l.resize(chr_id as usize + 1, 0); }
+            l[chr_id as usize] = seq.len() as u64;
+        }
         let per_level = chr_to_entries_n(chr_id, &seq, k, s, t, max_levels, mode);
         drop(seq);
         for (li, entries) in per_level.into_iter().enumerate() {
@@ -462,7 +508,7 @@ pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_l
         // being processed (≈ one per worker), so peak resident genome is a
         // handful of chromosomes rather than the whole file. Extraction dwarfs
         // gzip decode, so the reader stays comfortably ahead at this small depth.
-        let (tx, rx) = sync_channel::<(u8, Vec<u8>)>(2);
+        let (tx, rx) = sync_channel::<(u32, Vec<u8>)>(2);
         std::thread::scope(|scope| {
             // Producer: assign chr_id in file order so it matches chr_names.
             let producer = scope.spawn(move || {
@@ -470,7 +516,7 @@ pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_l
                 let mut chr_id: usize = 0;
                 for_each_fasta_chr(genome_path, |name, seq| {
                     names.push(name);
-                    tx.send((chr_id as u8, seq)).expect("index build worker hung up");
+                    tx.send((chr_id as u32, seq)).expect("index build worker hung up");
                     chr_id += 1;
                 });
                 names // tx dropped here → channel closes → consumers finish
@@ -529,7 +575,7 @@ pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_l
                             g = freed.wait(g).unwrap();
                         }
                     };
-                    process(i as u8, read_fasta_record(genome_path, &records[i]));
+                    process(i as u32, read_fasta_record(genome_path, &records[i]));
                 });
             }
         });
@@ -537,7 +583,7 @@ pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_l
     };
     println!("{} chromosomes", chr_names.len());
 
-    let mut merged: Vec<Vec<(u64, u8, u32)>> =
+    let mut merged: Vec<Vec<(u64, u32, u32)>> =
         merged.into_iter().map(|m| m.into_inner().unwrap()).collect();
     // Drop trailing empty levels (can happen for short genomes / large k)
     while merged.last().map_or(false, |v| v.is_empty()) { merged.pop(); }
@@ -562,50 +608,65 @@ pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_l
         .collect();
     println!("    {}", level_counts.join("  "));
 
-    // Convert AoS build buffers → SoA levels.
-    let levels: Vec<Level> = merged.into_par_iter().map(Level::from_aos).collect();
+    // Pack the build tuples into entry words, one level at a time so only one
+    // level is held in both forms at once.
+    let mut lens = lens.into_inner().unwrap();
+    lens.resize(chr_names.len(), 0);
+    let (chr_starts, pos_bits) = chr_layout(&lens);
+    let levels: Vec<Level> = merged.into_iter()
+        .map(|entries| Level::from_aos(entries, &chr_starts, pos_bits)).collect();
 
     let elapsed = t0.elapsed();
-    (GIndex { levels, chr_names }, elapsed)
+    let chr_lut = chr_lut(&chr_starts, pos_bits);
+    (GIndex { levels, chr_names, chr_starts, pos_bits, chr_lut }, elapsed)
 }
 
 // ── Index serialisation ───────────────────────────────────────────────────────
-// Format v7 ("SYNCL2\x07\x00"):
+// Format v8 ("SYNCL2\x08\x00"):
 //   8  bytes  magic
 //   4  bytes  k  (u32 LE)   4 bytes  s   4 bytes  t
 //   1  byte   seed_mode (0 = Syncmer)   1 byte  atom flag (always 1 = k-mer atom)
-//   4  bytes  num_chrs (u32 LE);  per chr: 4-byte len + UTF-8 bytes
+//   4  bytes  num_chrs (u32 LE);  per chr: 4-byte len + UTF-8 bytes + 8-byte start
+//   4  bytes  pos_bits (u32 LE)
 //   4  bytes  num_levels (u32 LE)
-//   per level: 8-byte num_entries + entries × 13 bytes (8 hash | 1 chr | 4 pos)
+//   per level: 8-byte num_entries, entry words × 8 bytes, then the bucket table
+//   ((1 << bucket_bits(num_entries)) + 1) × 8 bytes (start | filter << 32)
 //   Stored level 0 = unused placeholder, level 1 = L1 blocks, level 2 = L2, …
-// v6/v7 load; older formats must be rebuilt.
+// Older formats must be rebuilt.
 
-/// Write one level in the packed 13-bytes/entry on-disk format.
-pub(crate) fn write_entries(w: &mut impl Write, lvl: &Level) {
-    w.write_all(&(lvl.len() as u64).to_le_bytes()).unwrap();
-    // Encode a chunk of records into one buffer and write it with a single call;
-    // three tiny write_all calls per entry spent most of the save time in
-    // BufWriter bookkeeping rather than in I/O.
+/// Write a u64 slice little-endian, a chunk per write call.
+fn write_u64s(w: &mut impl Write, xs: impl ExactSizeIterator<Item = u64>) {
     const CHUNK: usize = 1 << 16;
-    let mut buf = vec![0u8; CHUNK * 13];
-    for ((h, c), p) in lvl.hashes.chunks(CHUNK).zip(lvl.chrs.chunks(CHUNK)).zip(lvl.poss.chunks(CHUNK)) {
-        let out = &mut buf[..h.len() * 13];
-        for (i, rec) in out.chunks_exact_mut(13).enumerate() {
-            rec[..8].copy_from_slice(&h[i].to_le_bytes());
-            rec[8] = c[i];
-            rec[9..].copy_from_slice(&p[i].to_le_bytes());
-        }
-        w.write_all(out).unwrap();
+    let mut buf = Vec::with_capacity(CHUNK * 8);
+    for x in xs {
+        buf.extend_from_slice(&x.to_le_bytes());
+        if buf.len() == CHUNK * 8 { w.write_all(&buf).unwrap(); buf.clear(); }
     }
+    w.write_all(&buf).unwrap();
+}
+
+/// Read `n` little-endian u64s at `offset`; each fixed-size chunk opens its own
+/// handle, so the read and decode spread over the threads.
+fn read_u64s(path: &str, offset: u64, n: usize) -> Vec<u64> {
+    let mut out = vec![0u64; n];
+    const CHUNK: usize = 1 << 18;
+    out.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, xs)| {
+        let mut f = File::open(path).unwrap_or_else(|e| panic!("Cannot open {path}: {e}"));
+        f.seek(SeekFrom::Start(offset + (ci * CHUNK * 8) as u64)).unwrap();
+        let mut buf = vec![0u8; xs.len() * 8];
+        f.read_exact(&mut buf).unwrap();
+        for (x, b) in xs.iter_mut().zip(buf.chunks_exact(8)) {
+            *x = u64::from_le_bytes(b.try_into().unwrap());
+        }
+    });
+    out
 }
 
 pub(crate) fn save_index(idx: &GIndex, path: &str, k: usize, s: usize, t: usize, mode: SeedMode) {
     let file = File::create(path)
         .unwrap_or_else(|e| panic!("Cannot create {path}: {e}"));
     let mut w = BufWriter::with_capacity(1 << 23, file);
-    // v7: like v6 but adds a 1-byte atom flag (1 = k-mer atom, 0 = s-mer atom)
-    // immediately after the seed_mode byte.  v6 loads with atom defaulted to 0.
-    w.write_all(b"SYNCL2\x07\x00").unwrap();
+    w.write_all(b"SYNCL2\x08\x00").unwrap();
     w.write_all(&(k as u32).to_le_bytes()).unwrap();
     w.write_all(&(s as u32).to_le_bytes()).unwrap();
     w.write_all(&(t as u32).to_le_bytes()).unwrap();
@@ -613,14 +674,18 @@ pub(crate) fn save_index(idx: &GIndex, path: &str, k: usize, s: usize, t: usize,
     // Atom flag byte: bit0 = k-mer atom (always 1 now); kept for format stability.
     w.write_all(&[1u8]).unwrap();
     w.write_all(&(idx.chr_names.len() as u32).to_le_bytes()).unwrap();
-    for name in &idx.chr_names {
+    for (name, &start) in idx.chr_names.iter().zip(&idx.chr_starts) {
         let b = name.as_bytes();
         w.write_all(&(b.len() as u32).to_le_bytes()).unwrap();
         w.write_all(b).unwrap();
+        w.write_all(&start.to_le_bytes()).unwrap();
     }
+    w.write_all(&idx.pos_bits.to_le_bytes()).unwrap();
     w.write_all(&(idx.levels.len() as u32).to_le_bytes()).unwrap();
     for lvl in &idx.levels {
-        write_entries(&mut w, lvl);
+        w.write_all(&(lvl.len() as u64).to_le_bytes()).unwrap();
+        write_u64s(&mut w, lvl.words.iter().copied());
+        write_u64s(&mut w, lvl.buckets.iter().map(|b| b.start as u64 | (b.filter as u64) << 32));
     }
     w.flush().unwrap();
 }
@@ -634,87 +699,55 @@ pub(crate) fn load_index(path: &str) -> (GIndex, usize, usize, usize, SeedMode) 
     let file = File::open(path)
         .unwrap_or_else(|e| panic!("Cannot open {path}: {e}"));
     // Only the header is read through this reader; the levels are read by
-    // `read_level` with their own handles.
+    // `read_u64s` with their own handles.
     let mut r = BufReader::with_capacity(1 << 16, file);
 
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).unwrap();
     assert!(&magic[..6] == b"SYNCL2", "Not a valid SYNCL2 index file");
+    let version = magic[6];
+    assert!(version >= 8, "index version {version} too old; rebuild with --build-index");
 
     let k = read_u32le(&mut r) as usize;
     let s = read_u32le(&mut r) as usize;
     let t = read_u32le(&mut r) as usize;
-
-    let version = magic[6];
-    let mode = if version >= 5 {
-        let mut b = [0u8; 1];
-        r.read_exact(&mut b).unwrap();   // seed-mode byte (always syncmer)
-        SeedMode::Syncmer
-    } else {
-        SeedMode::Syncmer
-    };
-    // v7+: 1-byte atom flag follows the seed-mode byte. The atom is always the
-    // full k-mer now, so the flag is read and ignored.
-    if version >= 7 {
-        let mut b = [0u8; 1];
-        r.read_exact(&mut b).unwrap();
-    }
+    // Seed-mode byte (always syncmer) and atom flag (always k-mer): read and ignored.
+    let mut b2 = [0u8; 2];
+    r.read_exact(&mut b2).unwrap();
+    let mode = SeedMode::Syncmer;
 
     let num_chrs = read_u32le(&mut r) as usize;
     let mut chr_names = Vec::with_capacity(num_chrs);
+    let mut chr_starts = Vec::with_capacity(num_chrs);
     for _ in 0..num_chrs {
         let len = read_u32le(&mut r) as usize;
         let mut buf = vec![0u8; len];
         r.read_exact(&mut buf).unwrap();
         chr_names.push(String::from_utf8(buf).unwrap());
-    }
-
-    // Read one level directly into SoA arrays from the packed 13-byte format.
-    // The entries are decoded in parallel: each fixed-size chunk opens its own
-    // handle at its own offset and fills its slice of the pre-sized arrays, so
-    // the read and the AoS→SoA decode both spread over the threads (on a
-    // single thread this is the old chunked loop minus the per-entry pushes).
-    // Returns the level and the file offset just past it.
-    fn read_level(path: &str, offset: u64) -> (Level, u64) {
-        let open_at = |at: u64| {
-            let mut f = File::open(path).unwrap_or_else(|e| panic!("Cannot open {path}: {e}"));
-            f.seek(SeekFrom::Start(at)).unwrap();
-            f
-        };
         let mut b8 = [0u8; 8];
-        open_at(offset).read_exact(&mut b8).unwrap();
-        let num = u64::from_le_bytes(b8) as usize;
-        let data = offset + 8;
-        let mut hashes = vec![0u64; num];
-        let mut chrs   = vec![0u8;  num];
-        let mut poss   = vec![0u32; num];
-        const CHUNK: usize = 1 << 18;
-        hashes.par_chunks_mut(CHUNK).zip(chrs.par_chunks_mut(CHUNK)).zip(poss.par_chunks_mut(CHUNK))
-            .enumerate()
-            .for_each(|(ci, ((h, c), p))| {
-                let mut buf = vec![0u8; h.len() * 13];
-                open_at(data + (ci * CHUNK * 13) as u64).read_exact(&mut buf).unwrap();
-                for (i, rec) in buf.chunks_exact(13).enumerate() {
-                    h[i] = u64::from_le_bytes(rec[..8].try_into().unwrap());
-                    c[i] = rec[8];
-                    p[i] = u32::from_le_bytes(rec[9..].try_into().unwrap());
-                }
-            });
-        (Level::new(hashes, chrs, poss), data + num as u64 * 13)
+        r.read_exact(&mut b8).unwrap();
+        chr_starts.push(u64::from_le_bytes(b8));
     }
+    let pos_bits = read_u32le(&mut r);
 
-    assert!(version >= 6, "index version {version} too old; rebuild with --build-index");
-    // Explicit num_levels + entries in level order (level 0 = unused placeholder).
     let num_levels = read_u32le(&mut r) as usize;
     let mut offset = r.stream_position().unwrap();
-    drop(r);
     let levels: Vec<Level> = (0..num_levels).map(|_| {
-        let (lvl, next) = read_level(path, offset);
-        offset = next;
-        lvl
+        r.seek(SeekFrom::Start(offset)).unwrap();
+        let mut b8 = [0u8; 8];
+        r.read_exact(&mut b8).unwrap();
+        let n = u64::from_le_bytes(b8) as usize;
+        let bits = bucket_bits(n);
+        let words = read_u64s(path, offset + 8, n);
+        let nb = (1usize << bits) + 1;
+        let buckets = read_u64s(path, offset + 8 + 8 * n as u64, nb).into_iter()
+            .map(|x| Bucket { start: x as u32, filter: (x >> 32) as u32 }).collect();
+        offset += 8 + 8 * (n + nb) as u64;
+        Level { words, buckets, shift: 64 - bits }
     }).collect();
 
-    (GIndex { levels, chr_names }, k, s, t, mode)
+    let chr_lut = chr_lut(&chr_starts, pos_bits);
+    (GIndex { levels, chr_names, chr_starts, pos_bits, chr_lut }, k, s, t, mode)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
