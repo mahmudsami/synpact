@@ -572,48 +572,57 @@ fn merge_by_start(a: &[Block], b: &[Block]) -> Vec<Block> {
 // 6.  Statistics
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Extract all hierarchy levels from one N-free segment.
-/// Returns result[0] = L1 anchors, result[1] = L2, … up to max_levels.
-/// Used during index construction.
-pub(crate) fn extract_all_levels(seq: &[u8], k: usize, s: usize, t: usize, max_levels: usize,
-                      mode: SeedMode) -> Vec<Vec<(u64, u32)>>
+/// Open syncmers of one N-free segment as parallel arrays (s-mer value,
+/// position), for the index build. Whether a k-mer is an open syncmer depends on
+/// that k-mer alone, so selecting over 1 Mbp slices gives exactly one pass's
+/// result, without that pass's 16-byte-per-syncmer vector or a second copy of
+/// the values.
+pub(crate) fn select_seeds_soa(seq: &[u8], k: usize, s: usize, t: usize, mode: SeedMode)
+    -> (Vec<u64>, Vec<u32>)
+{
+    const SLICE: usize = 1 << 20;
+    let expect = seq.len() / (k - s + 1) * 17 / 16;   // density ≈ 1/(k − s + 1), plus headroom
+    let (mut vals, mut pos) = (Vec::with_capacity(expect), Vec::with_capacity(expect));
+    let mut a = 0;
+    while a + k <= seq.len() {
+        let b = (a + SLICE).min(seq.len() - k + 1);   // k-mers starting in a..b
+        for sm in select_seeds_light(&seq[a..b + k - 1], k, s, t, mode) {
+            vals.push(sm.value);
+            pos.push(a as u32 + sm.pos);
+        }
+        a = b;
+    }
+    (vals, pos)
+}
+
+/// Build the block hierarchy of one segment from its syncmers (as returned by
+/// [`select_seeds_soa`]) and call `emit(li, hash, pos)` for every block at a
+/// level ≥ --min-level (li = level − 1). Used during index construction.
+pub(crate) fn extract_all_levels(smer_vals: Vec<u64>, syncmer_pos: Vec<u32>, max_levels: usize,
+                                 mut emit: impl FnMut(usize, u64, u32))
 {
     // Only levels ≥ min_level are stored in the index. Lower levels must still be
-    // *computed* (each level is parsed from the one below), but their (hash, pos)
-    // entry tuples are never emitted — building them only to discard them wastes
-    // the build's largest entry vec (L1 has the most blocks).
+    // *computed* (each level is parsed from the one below), but are not emitted.
     let min_level = min_lvl();
-
-    let syncmers = select_seeds_light(seq, k, s, t, mode);
-    if syncmers.is_empty() { return vec![]; }
-
-    let smer_vals: Vec<u64> = syncmers.iter().map(|sm| sm.value).collect();
+    if smer_vals.is_empty() { return; }
     let l1_raw = locally_consistent_parsing(&smer_vals);
 
     let mut cur_hashes: Vec<u64> = Vec::with_capacity(l1_raw.len());
     let mut cur_pos:    Vec<u32> = Vec::with_capacity(l1_raw.len());
     let store_l1 = 1 >= min_level;
-    let mut first_out: Vec<(u64, u32)> =
-        if store_l1 { Vec::with_capacity(l1_raw.len()) } else { Vec::new() };
-
     for blk in &l1_raw {
         let h   = block_hash_for_level(&smer_vals[blk.range()], 0);
-        let pos = syncmers[blk.first()].pos;
+        let pos = syncmer_pos[blk.first()];
         cur_hashes.push(h);
         cur_pos.push(pos);
-        if store_l1 { first_out.push((h, pos)); }
+        if store_l1 { emit(0, h, pos); }
     }
-    // The syncmer atoms, their s-mer values and the L1 block index lists are dead
-    // once the L1 block hashes/positions exist. These are the heaviest per-segment
-    // allocations (millions of tiny `Vec<usize>` in `l1_raw`); free them before
-    // building L2…L6 so they don't stay resident through the upper levels and, more
-    // importantly, don't stack up across worker threads into the build's peak.
+    // The syncmers and the L1 block list are dead once the L1 block hashes and
+    // positions exist; free them before building L2…L6 so they don't stack up
+    // across worker threads into the build's peak.
     drop(l1_raw);
     drop(smer_vals);
-    drop(syncmers);
-
-    // all[0] = L1 blocks, all[1] = L2 blocks, … (empty for levels below min_level).
-    let mut all: Vec<Vec<(u64, u32)>> = vec![first_out];
+    drop(syncmer_pos);
 
     for level_1idx in 2..=max_levels {
         if cur_hashes.len() < 2 { break; }
@@ -623,23 +632,16 @@ pub(crate) fn extract_all_levels(seq: &[u8], k: usize, s: usize, t: usize, max_l
         let mut next_hashes = Vec::with_capacity(next_raw.len());
         let mut next_pos    = Vec::with_capacity(next_raw.len());
         let store = level_1idx >= min_level;
-        let mut level_out: Vec<(u64, u32)> =
-            if store { Vec::with_capacity(next_raw.len()) } else { Vec::new() };
-
         for blk in &next_raw {
             let h   = block_hash_for_level(&cur_hashes[blk.range()], level_1idx - 1);
             let pos = cur_pos[blk.first()];
             next_hashes.push(h);
             next_pos.push(pos);
-            if store { level_out.push((h, pos)); }
+            if store { emit(level_1idx - 1, h, pos); }
         }
-
-        all.push(level_out);
         cur_hashes = next_hashes;
         cur_pos    = next_pos;
     }
-
-    all
 }
 
 /// A block at any hierarchy level. `level` is 1-indexed: 1 = L1 (leaf), 2 = L2, …
