@@ -153,7 +153,7 @@ impl<'a> Hits<'a> {
     #[inline] pub(crate) fn is_empty(&self) -> bool { self.words.is_empty() }
     /// Iterate (chr_id, chromosome position) pairs.
     #[inline]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (u8, u32)> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let GIndex { chr_starts, chr_lut, pos_bits, .. } = self.index;
         let pos_mask = (1u64 << pos_bits) - 1;
         self.words.iter().map(move |&w| {
@@ -162,8 +162,7 @@ impl<'a> Hits<'a> {
             // chromosome that starts within the block (usually none).
             let mut c = chr_lut[(g >> LUT_SHIFT) as usize] as usize;
             while chr_starts.get(c + 1).is_some_and(|&s| s <= g) { c += 1; }
-            // chr ids are u8 downstream (> 256 chromosomes wrap, as before).
-            (c as u8, (g - chr_starts[c]) as u32)
+            (c as u32, (g - chr_starts[c]) as u32)
         })
     }
 }

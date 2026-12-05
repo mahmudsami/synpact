@@ -58,7 +58,7 @@ impl Drop for CloseOnPanic<'_> {
 }
 
 pub(crate) struct MapResult {
-    pub(crate) chr:    u8,
+    pub(crate) chr:    u32,
     pub(crate) pos:    i64,   // inferred reference start (may be negative near contig ends)
     pub(crate) strand: bool,  // true = forward
     pub(crate) votes:  u32,
@@ -123,7 +123,7 @@ pub(crate) fn map_read_with_occ(fwd: &[SyncmerLight], rc: &[SyncmerLight], index
                 let cands = close_candidates(anchors, min_votes, 8);
                 let score: Vec<f64> = match mode {
                     Tiebreak::Floor => {
-                        let keys: Vec<(u8, i64)> = cands.iter().map(|c| (c.chr, c.off)).collect();
+                        let keys: Vec<(u32, i64)> = cands.iter().map(|c| (c.chr, c.off)).collect();
                         floor_support(syncmers, index, k, max_occ, max_occ_l1, &keys)
                             .into_iter().map(|s| s as f64).collect()
                     }
