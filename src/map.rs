@@ -80,17 +80,21 @@ pub(crate) fn map_read_with_occ(fwd: &[SyncmerLight], rc: &[SyncmerLight], index
     let mode = tiebreak();
     let tiebreak = margin_ppm > 0 && mode != Tiebreak::Votes;
     let span = span_switch();
+    // Reused buffers, taken out of the thread-local for this read and put back at the end.
+    let mut bufs = READ_BUFS.take();
+    let ReadBufs { anchors: kept, vote } = &mut bufs;
     let mut best: Option<MapResult> = None;
     let mut second_score: u32 = 0;
-    let mut vote_buf = VoteBuf::default();   // vote_locus scratch, shared by both strands
-    // Both strands' anchors, sorted by vote_locus, kept for the near-tie tiebreak.
-    let mut kept: Vec<Vec<Anchor>> = Vec::new();
 
-    for (seq, strand) in [(&fwd[..], true), (&rc[..], false)] {
-        let mut anchors = collect_anchors(seq, index, k, max_occ, max_occ_l1);
-        let (top, second_here) = timed(&PROF_SELECT, || vote_locus(&mut anchors, &mut vote_buf));
+    // Both strands' anchors stay in `kept`, sorted by vote_locus, for the
+    // near-tie tiebreak and the read-span switch; otherwise slot 0 serves both.
+    let both = tiebreak || span.is_some();
+    for (i, (seq, strand)) in [(&fwd[..], true), (&rc[..], false)].into_iter().enumerate() {
+        let s = if both { i } else { 0 };
+        let (anchors, vote_buf) = (&mut kept[s], &mut vote[s]);
+        collect_anchors(seq, index, k, max_occ, max_occ_l1, anchors);
+        let (top, second_here) = timed(&PROF_SELECT, || vote_locus(anchors, vote_buf));
         second_score = second_score.max(second_here);
-        if tiebreak || span.is_some() { kept.push(anchors); }
 
         if let Some((chr, pos, score)) = top {
             let candidate = MapResult { chr, pos, strand, votes: score, mapq: 0 };
@@ -119,8 +123,8 @@ pub(crate) fn map_read_with_occ(fwd: &[SyncmerLight], rc: &[SyncmerLight], index
         if second_score >= min_votes {
             // (strand, candidate, tiebreak score, is the vote-best)
             let mut pick: Option<(bool, Candidate, f64, bool)> = None;
-            for (anchors, (syncmers, strand)) in kept.iter().zip([(fwd, true), (rc, false)]) {
-                let cands = close_candidates(anchors, min_votes, 8);
+            for ((anchors, vb), (syncmers, strand)) in kept.iter().zip(vote.iter()).zip([(fwd, true), (rc, false)]) {
+                let cands = close_candidates(anchors, vb.sums(), min_votes, 8);
                 let score: Vec<f64> = match mode {
                     Tiebreak::Floor => {
                         let keys: Vec<(u32, i64)> = cands.iter().map(|c| (c.chr, c.off)).collect();
@@ -158,8 +162,8 @@ pub(crate) fn map_read_with_occ(fwd: &[SyncmerLight], rc: &[SyncmerLight], index
         if second_score >= min_votes {
             let mut vb_span: Option<u32> = None;
             let mut widest: Option<(bool, Candidate)> = None;
-            for (anchors, strand) in kept.iter().zip([true, false]) {
-                for c in close_candidates(anchors, min_votes, 8) {
+            for ((anchors, vb), strand) in kept.iter().zip(vote.iter()).zip([true, false]) {
+                for c in close_candidates(anchors, vb.sums(), min_votes, 8) {
                     if strand == b.strand && c.chr == b.chr && c.off == b.pos { vb_span = Some(c.q_span); }
                     let wider = match &widest {
                         None => true,
@@ -177,7 +181,22 @@ pub(crate) fn map_read_with_occ(fwd: &[SyncmerLight], rc: &[SyncmerLight], index
             }
         }
     }
+    READ_BUFS.set(bufs);
     (best, second_score, switched)
+}
+
+/// Per-thread buffers reused across reads: both strands' anchors and
+/// vote_locus's buffers (whose window sums close_candidates reuses). A read in
+/// a repeat carries up to ~10⁵ anchors (~10⁶ with --preset optimized), which
+/// fresh vectors would regrow, and copy, for every read.
+#[derive(Default)]
+struct ReadBufs {
+    anchors: [Vec<Anchor>; 2],
+    vote:    [VoteBuf; 2],
+}
+
+thread_local! {
+    static READ_BUFS: std::cell::RefCell<ReadBufs> = std::cell::RefCell::default();
 }
 
 /// MAPQ of a read whose best locus has `votes` and whose best genuinely different
