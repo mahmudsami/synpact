@@ -6,6 +6,7 @@ use std::fs::File;
 use std::time::Instant;
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 pub(crate) struct GIndex {
     /// levels[0] = unused placeholder, levels[1] = L1 block entries, levels[2] = L2, …
@@ -67,6 +68,16 @@ pub(crate) struct Bucket {
     pub(crate) filter: u32,
 }
 
+/// A build-time index entry: a block hash and its position in its chromosome.
+/// The chromosome is that of the chunk holding the entry. 12 bytes (a `(u64,
+/// u32)` tuple pads to 16).
+#[derive(Clone, Copy)]
+#[repr(C, packed(4))]
+pub(crate) struct Entry {
+    pub(crate) hash: u64,
+    pub(crate) pos:  u32,
+}
+
 /// Number of bucket bits for a level of `n` entries (≈ 4–8 entries per bucket).
 fn bucket_bits(n: usize) -> u32 {
     (usize::BITS - n.leading_zeros()).saturating_sub(3).max(1)
@@ -84,31 +95,74 @@ impl Level {
         Some(self.buckets[b].start as usize..self.buckets[b + 1].start as usize)
     }
 
-    /// Pack sorted (hash, chr, pos) build entries into words and build the
-    /// bucket table.
-    pub(crate) fn from_aos(entries: Vec<(u64, u32, u32)>, chr_starts: &[u64], pos_bits: u32) -> Self {
-        assert!(entries.len() <= u32::MAX as usize, "index level has more than 2^32 entries");
-        let bits = bucket_bits(entries.len());
+    /// Pack one level's build entries (chunks of one chromosome each, in any
+    /// order) into words and build the bucket table.
+    ///
+    /// The entries are counted into the bucket table, then each one's word is
+    /// written straight to its bucket's next free slot and each bucket is sorted
+    /// — the same words in the same order as sorting all entries by (hash, chr,
+    /// pos) and packing them, without a second full-size copy or a global sort.
+    /// Each chunk is freed as soon as it is placed.
+    pub(crate) fn from_chunks(chunks: Vec<(u32, Vec<Entry>)>, chr_starts: &[u64], pos_bits: u32) -> Self {
+        let n: usize = chunks.iter().map(|(_, c)| c.len()).sum();
+        assert!(n <= u32::MAX as usize, "index level has more than 2^32 entries");
+        let bits = bucket_bits(n);
         let shift = 64 - bits;
         let hi = !((1u64 << pos_bits) - 1);
-        let mut buckets = vec![Bucket::default(); (1usize << bits) + 1];
-        for &(h, _, _) in &entries {
+        // Count and place in parallel over the chunks, with atomic counters.
+        // Entries of one bucket land in any order, but each bucket is sorted
+        // below, so the result does not depend on the thread count.
+        let nb = 1usize << bits;
+        let count: Vec<AtomicU32> = (0..=nb).map(|_| AtomicU32::new(0)).collect();
+        let filter: Vec<AtomicU32> = (0..nb).map(|_| AtomicU32::new(0)).collect();
+        chunks.par_iter().for_each(|(_, c)| for e in c {
+            let h = e.hash;
             let b = (h >> shift) as usize;
-            buckets[b + 1].start += 1;
-            buckets[b].filter |= filter_bits(h << bits);
+            count[b + 1].fetch_add(1, Relaxed);
+            filter[b].fetch_or(filter_bits(h << bits), Relaxed);
+        });
+        let mut buckets = Vec::with_capacity(nb + 1);
+        let mut start = 0u32;
+        for b in 0..=nb {
+            start += count[b].load(Relaxed);
+            buckets.push(Bucket { start, filter: filter.get(b).map_or(0, |f| f.load(Relaxed)) });
         }
-        for b in 1..buckets.len() { buckets[b].start += buckets[b - 1].start; }
+        drop(filter);
+        // `count` becomes each bucket's next free slot.
+        for (c, b) in count.iter().zip(&buckets) { c.store(b.start, Relaxed); }
 
-        let mut words: Vec<u64> = entries.par_iter()
-            .map(|&(h, c, p)| ((h << bits) & hi) | (chr_starts[c as usize] + p as u64))
-            .collect();
-        drop(entries);
-        // Distinct hashes whose stored bits coincide are now adjacent but may be
-        // out of position order: restore word order within each bucket.
-        for b in 0..buckets.len() - 1 {
-            let s = &mut words[buckets[b].start as usize..buckets[b + 1].start as usize];
-            if !s.is_sorted() { s.sort_unstable(); }
+        let mut words = vec![0u64; n];
+        const _: () = assert!(std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>());
+        // SAFETY: AtomicU64 has the same size and bit validity as u64, and the same
+        // alignment (asserted above; not so on some 32-bit targets), and `words` is
+        // not otherwise accessed while `slots` is alive.
+        let slots: &[AtomicU64] = unsafe { &*(words.as_mut_slice() as *mut [u64] as *const [AtomicU64]) };
+        chunks.into_par_iter().for_each(|(chr, c)| {
+            let base = chr_starts[chr as usize];
+            for e in c {
+                let h = e.hash;
+                let i = count[(h >> shift) as usize].fetch_add(1, Relaxed) as usize;
+                slots[i].store(((h << bits) & hi) | (base + e.pos as u64), Relaxed);
+            }
+        });
+        drop(count);
+
+        // Sort every bucket, in parallel over groups of buckets.
+        const GROUP: usize = 1 << 12;
+        let mut parts = Vec::new();
+        let mut rest = words.as_mut_slice();
+        for g0 in (0..nb).step_by(GROUP) {
+            let g1 = (g0 + GROUP).min(nb);
+            let (part, tail) = rest.split_at_mut((buckets[g1].start - buckets[g0].start) as usize);
+            parts.push((part, &buckets[g0..=g1]));
+            rest = tail;
         }
+        parts.into_par_iter().for_each(|(part, bs)| {
+            let base = bs[0].start;
+            for w in bs.windows(2) {
+                part[(w[0].start - base) as usize..(w[1].start - base) as usize].sort_unstable();
+            }
+        });
         Level { words, buckets, shift }
     }
 }
@@ -153,7 +207,7 @@ impl<'a> Hits<'a> {
     #[inline] pub(crate) fn is_empty(&self) -> bool { self.words.is_empty() }
     /// Iterate (chr_id, chromosome position) pairs.
     #[inline]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (u8, u32)> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let GIndex { chr_starts, chr_lut, pos_bits, .. } = self.index;
         let pos_mask = (1u64 << pos_bits) - 1;
         self.words.iter().map(move |&w| {
@@ -162,8 +216,7 @@ impl<'a> Hits<'a> {
             // chromosome that starts within the block (usually none).
             let mut c = chr_lut[(g >> LUT_SHIFT) as usize] as usize;
             while chr_starts.get(c + 1).is_some_and(|&s| s <= g) { c += 1; }
-            // chr ids are u8 downstream (> 256 chromosomes wrap, as before).
-            (c as u8, (g - chr_starts[c]) as u32)
+            (c as u32, (g - chr_starts[c]) as u32)
         })
     }
 }
@@ -422,41 +475,37 @@ fn next_n_or_not(seq: &[u8], from: usize, want_n: bool) -> usize {
 
 /// Extract entries for all N levels from one chromosome (N-split on 'N' runs).
 /// Returns a Vec of N vecs: result[0] = L1 entries, result[1] = L2, …
-pub(crate) fn chr_to_entries_n(chr_id: u32, seq: &[u8], k: usize, s: usize, t: usize, max_levels: usize,
-                    mode: SeedMode) -> Vec<Vec<(u64, u32, u32)>>
+///
+/// Every segment's syncmers are selected first, so the sequence is freed before
+/// the block hierarchies are built: the sequence and the hierarchy working set
+/// are never resident together.
+pub(crate) fn chr_to_entries_n(seq: Vec<u8>, k: usize, s: usize, t: usize, max_levels: usize,
+                    mode: SeedMode) -> Vec<Vec<Entry>>
 {
-    // per_level slot `li` holds L(li+1). Levels below --min-level are not stored
-    // (kept as empty slots so a block's level still indexes its array).
-    let min_level = min_lvl();
-    let mut per_level: Vec<Vec<(u64, u32, u32)>> = vec![Vec::new(); max_levels];
-    let flush = |s0: usize, end: usize, per_level: &mut Vec<Vec<(u64, u32, u32)>>| {
-        if end - s0 < k { return; }
-        let levels = extract_all_levels(&seq[s0..end], k, s, t, max_levels, mode);
-        for (li, entries) in levels.into_iter().enumerate() {
-            if li < per_level.len() && (li + 1) >= min_level {
-                for (h, pos) in entries {
-                    per_level[li].push((h, chr_id, s0 as u32 + pos));
-                }
-            }
-        }
-    };
-
     // Segments are the maximal runs of non-'N' bytes.
-    let mut s0 = next_n_or_not(seq, 0, false);
+    let mut segs = Vec::new();
+    let mut s0 = next_n_or_not(&seq, 0, false);
     while s0 < seq.len() {
-        let end = next_n_or_not(seq, s0, true);
-        flush(s0, end, &mut per_level);
-        s0 = next_n_or_not(seq, end, false);
+        let end = next_n_or_not(&seq, s0, true);
+        if end - s0 >= k { segs.push((s0 as u32, select_seeds_soa(&seq[s0..end], k, s, t, mode))); }
+        s0 = next_n_or_not(&seq, end, false);
     }
+    drop(seq);
 
+    // per_level slot `li` holds L(li+1); levels below --min-level stay empty.
+    let mut per_level: Vec<Vec<Entry>> = vec![Vec::new(); max_levels];
+    for (s0, (vals, pos)) in segs {
+        extract_all_levels(vals, pos, max_levels, |li, h, p| per_level[li].push(Entry { hash: h, pos: s0 + p }));
+    }
+    // Drop growth slack: these vectors are held until all chromosomes are done.
+    for v in &mut per_level { v.shrink_to_fit(); }
     per_level
 }
 
 /// Index build: cap on the sequence bases (per worker thread) whose entries are
-/// being extracted at once from a plain FASTA. Extraction peaks at ≈5 bytes of
-/// working memory per base, so 150 Mbp/thread ≈ 0.75 GB/thread — about what the
-/// streaming build reached with its staggered starts (≈7 GB on CHM13 with 10
-/// threads) while still keeping every thread busy.
+/// being extracted at once from a plain FASTA. Extraction peaks at ≈2 bytes of
+/// working memory per base (≈4 with the denser syncmers of k 27, s 24), so
+/// 150 Mbp/thread ≈ 0.3–0.6 GB/thread, while still keeping every thread busy.
 const BUILD_BASES_PER_THREAD: u64 = 150_000_000;
 
 pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_levels: usize,
@@ -471,13 +520,15 @@ pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_l
     print!("    streaming sequences + extracting levels ≥ {min_level} of {max_levels} (parallel) ... ");
     std::io::stdout().flush().ok();
 
-    // Per-level entry accumulators, written by all workers (entries land in
-    // arbitrary completion order and are sorted afterwards). Each is a separate
-    // mutex so workers appending to different levels never contend.
-    let merged: Vec<Mutex<Vec<(u64, u32, u32)>>> =
+    // Per-level entry accumulators, written by all workers (chunks land in
+    // arbitrary completion order; entries are sorted afterwards). Each
+    // chromosome's entries are kept as their own chunk rather than appended to
+    // one growing vector, whose doubling would leave up to half of it as slack
+    // and copy it on every growth.
+    let merged: Vec<Mutex<Vec<(u32, Vec<Entry>)>>> =
         (0..max_levels).map(|_| Mutex::new(Vec::new())).collect();
 
-    // Extract one chromosome's entries and append them to `merged`.
+    // Extract one chromosome's entries and add them to `merged`.
     // Chromosome lengths by chr_id, for the genome-wide positions.
     let lens: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     let process = |chr_id: u32, seq: Vec<u8>| {
@@ -486,11 +537,10 @@ pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_l
             if l.len() <= chr_id as usize { l.resize(chr_id as usize + 1, 0); }
             l[chr_id as usize] = seq.len() as u64;
         }
-        let per_level = chr_to_entries_n(chr_id, &seq, k, s, t, max_levels, mode);
-        drop(seq);
+        let per_level = chr_to_entries_n(seq, k, s, t, max_levels, mode);
         for (li, entries) in per_level.into_iter().enumerate() {
             if li < merged.len() && !entries.is_empty() {
-                merged[li].lock().unwrap().extend(entries);
+                merged[li].lock().unwrap().push((chr_id, entries));
             }
         }
     };
@@ -583,38 +633,27 @@ pub(crate) fn build_index(genome_path: &str, k: usize, s: usize, t: usize, max_l
     };
     println!("{} chromosomes", chr_names.len());
 
-    let mut merged: Vec<Vec<(u64, u32, u32)>> =
+    let mut merged: Vec<Vec<(u32, Vec<Entry>)>> =
         merged.into_iter().map(|m| m.into_inner().unwrap()).collect();
     // Drop trailing empty levels (can happen for short genomes / large k)
     while merged.last().map_or(false, |v| v.is_empty()) { merged.pop(); }
-
-    print!("    sorting L1-L{max_levels} ... ");
-    std::io::stdout().flush().ok();
-    // Full-tuple key: entries arrive in nondeterministic worker order, so sort
-    // on (hash, chr, pos) — not hash alone — to keep the built index
-    // reproducible regardless of thread scheduling.
-    // Sorted in parallel (all levels at once, each with a parallel sort): the
-    // key is a total order and equal tuples are indistinguishable, so the
-    // result is identical to a sequential sort_unstable.
-    merged.par_iter_mut().for_each(|level| level.par_sort_unstable());
-    println!("done");
 
     // levels[0] is an unused placeholder (the old L0 raw-syncmer slot) so block
     // levels still index directly: levels[1]=L1, levels[2]=L2, …
     merged.insert(0, Vec::new());
 
     let level_counts: Vec<String> = merged.iter().enumerate()
-        .map(|(li, v)| format!("L{}: {}", li, commas(v.len() as u64)))
+        .map(|(li, v)| format!("L{}: {}", li, commas(v.iter().map(|(_, c)| c.len() as u64).sum())))
         .collect();
     println!("    {}", level_counts.join("  "));
 
-    // Pack the build tuples into entry words, one level at a time so only one
-    // level is held in both forms at once.
+    // Pack the entries into words one level at a time, freeing each level's
+    // chunks as it goes (largest level first: lower levels have more blocks).
     let mut lens = lens.into_inner().unwrap();
     lens.resize(chr_names.len(), 0);
     let (chr_starts, pos_bits) = chr_layout(&lens);
     let levels: Vec<Level> = merged.into_iter()
-        .map(|entries| Level::from_aos(entries, &chr_starts, pos_bits)).collect();
+        .map(|chunks| Level::from_chunks(chunks, &chr_starts, pos_bits)).collect();
 
     let elapsed = t0.elapsed();
     let chr_lut = chr_lut(&chr_starts, pos_bits);

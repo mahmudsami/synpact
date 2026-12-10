@@ -31,12 +31,12 @@ const CHR_SHIFT: u32 = 34;
 
 impl Anchor {
     #[inline]
-    pub(crate) fn new(chr: u8, q_pos: u32, r_pos: u32, weight: u32) -> Anchor {
+    pub(crate) fn new(chr: u32, q_pos: u32, r_pos: u32, weight: u32) -> Anchor {
         let biased_diag = (r_pos as i64 - q_pos as i64 + DIAG_BIAS) as u64;
         Anchor { key: (chr as u64) << CHR_SHIFT | biased_diag, q_pos, weight }
     }
     #[inline]
-    fn chr(&self) -> u8 { (self.key >> CHR_SHIFT) as u8 }
+    fn chr(&self) -> u32 { (self.key >> CHR_SHIFT) as u32 }
     /// Diagonal = r_pos − q_pos.
     #[inline]
     fn diag(&self) -> i64 { (self.key & ((1 << CHR_SHIFT) - 1)) as i64 - DIAG_BIAS }
@@ -56,15 +56,17 @@ impl Anchor {
 /// emitted a second time, so a locus that matches the read worse — more misses,
 /// more fallbacks — gains weight.) Shares from all missed parents are summed
 /// before the child is looked up, so every block is looked up at most once.
+///
+/// The anchors replace the contents of `anchors` (a buffer reused across reads).
 pub(crate) fn collect_anchors(
     syncmers: &[SyncmerLight], index: &GIndex, k: usize,
-    max_occ: usize, max_occ_l1: usize,
-) -> Vec<Anchor> {
+    max_occ: usize, max_occ_l1: usize, anchors: &mut Vec<Anchor>,
+) {
     // Build the read's levels only up to --max-level (and no higher than the index
     // holds), so anchoring starts at min(read's top level, --max-level, index top).
     let top = index.max_level().min(max_lvl());
     let forest = timed(&PROF_HIER, || extract_hier_blocks_n(syncmers, k, top));
-    let mut anchors = Vec::new();
+    anchors.clear();
     timed(&PROF_EMIT, || {
         let floor = min_lvl().max(1);
         let mut level = forest.top_level;
@@ -112,7 +114,6 @@ pub(crate) fn collect_anchors(
             level -= 1;
         }
     });
-    anchors
 }
 
 const VOTE_BAND: i64 = CLUSTER_WINDOW;
@@ -120,8 +121,10 @@ const VOTE_BAND: i64 = CLUSTER_WINDOW;
 /// Anchor sets at least this large are radix sorted; below it a comparison sort
 /// is cheaper than the radix sort's fixed histogram work.
 const RADIX_MIN: usize = 256;
-/// Radix digit width: 2¹¹ counters per pass (8 KB) stay in L1.
-const RADIX_BITS: u32 = 11;
+/// Radix digit width: the keys of a read's anchors (≈ 40 bits on a human genome)
+/// take 3 passes instead of 4 with 11 bits. The four digit histograms (128 KB)
+/// fit the L1 of Apple M-series cores, where 13 bits measured fastest.
+const RADIX_BITS: u32 = 13;
 
 /// Sort anchors by key, i.e. by (chr, diagonal).
 ///
@@ -139,8 +142,13 @@ fn sort_anchors(anchors: &mut Vec<Anchor>, scratch: &mut Vec<Anchor>) {
     }
     let (mut min, mut max) = (u64::MAX, 0u64);
     for a in anchors.iter() { min = min.min(a.key); max = max.max(a.key); }
-    // Keys are < 2⁴², so at most 4 digits of key − min.
+    // Keys within 2¹⁸ chromosomes of each other differ in at most 4 digits;
+    // wider spreads are sorted by comparison.
     let passes = (u64::BITS - (max - min).leading_zeros()).div_ceil(RADIX_BITS) as usize;
+    if passes > 4 {
+        anchors.sort_unstable_by_key(|a| a.key);
+        return;
+    }
     const MASK: u64 = (1 << RADIX_BITS) - 1;
     let mut counts = [[0u32; 1 << RADIX_BITS]; 4];
     for a in anchors.iter() {
@@ -199,6 +207,11 @@ pub(crate) struct VoteBuf {
     sums:    Vec<u32>,
 }
 
+impl VoteBuf {
+    /// The window sums of the last vote_locus call, one per anchor (as sorted).
+    pub(crate) fn sums(&self) -> &[u32] { &self.sums }
+}
+
 /// Locus selection by diagonal voting: anchors are sorted by (chr, diagonal =
 /// r_pos − q_pos) and a sliding window of width VOTE_BAND accumulates anchor
 /// weight; the heaviest window is the locus. Returns (best (chr, ref_offset,
@@ -215,8 +228,9 @@ pub(crate) struct VoteBuf {
 /// u32 rules saturation out; otherwise (never seen in practice) the comparison
 /// sort and two full scans give the same result as always.
 pub(crate) fn vote_locus(anchors: &mut Vec<Anchor>, buf: &mut VoteBuf)
-    -> (Option<(u8, i64, u32)>, u32)
+    -> (Option<(u32, i64, u32)>, u32)
 {
+    buf.sums.clear();
     if anchors.is_empty() { return (None, 0); }
     let total: u64 = anchors.iter().map(|x| x.weight as u64).sum();
     let unsaturated = total <= u32::MAX as u64;
@@ -228,7 +242,6 @@ pub(crate) fn vote_locus(anchors: &mut Vec<Anchor>, buf: &mut VoteBuf)
 
     // Pass 1: heaviest diagonal window.
     let sums = &mut buf.sums;
-    sums.clear();
     let (best_sum, best_lo, best_hi) = heaviest_window(anchors, |s| sums.push(s));
     if best_sum < MIN_VOTES { return (None, 0); }
 
@@ -271,7 +284,7 @@ pub(crate) fn vote_locus(anchors: &mut Vec<Anchor>, buf: &mut VoteBuf)
 /// A candidate locus of the near-tie tiebreak (`--tiebreak floor`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Candidate {
-    pub(crate) chr:   u8,
+    pub(crate) chr:   u32,
     /// Representative reference offset, as vote_locus: the diagonal of the window's
     /// smallest-q_pos anchor.
     pub(crate) off:   i64,
@@ -287,19 +300,17 @@ pub(crate) struct Candidate {
 /// with at least `min_votes`, at pairwise distinct loci (window keys more than 2·VOTE_BAND
 /// apart), heaviest first and, among equal weights, leftmost first — so whenever
 /// vote_locus's locus qualifies it comes first, with the same offset and votes.
-/// `anchors` must be sorted by key, as vote_locus leaves them.
-pub(crate) fn close_candidates(anchors: &[Anchor], min_votes: u32, k: usize) -> Vec<Candidate> {
+/// `anchors` must be sorted by key, as vote_locus leaves them, and `sums` must be
+/// vote_locus's window sums for them (VoteBuf::sums).
+pub(crate) fn close_candidates(anchors: &[Anchor], sums: &[u32], min_votes: u32, k: usize) -> Vec<Candidate> {
     let mut wins: Vec<(u32, usize, usize)> = Vec::new();
-    let (mut lo, mut sum) = (0usize, 0u32);
-    for hi in 0..anchors.len() {
-        sum = sum.saturating_add(anchors[hi].weight);
-        while anchors[hi].key - anchors[lo].key > VOTE_BAND as u64 {
-            sum = sum.saturating_sub(anchors[lo].weight);
-            lo += 1;
-        }
+    let mut lo = 0usize;
+    for (hi, &sum) in sums.iter().enumerate() {
+        if sum < min_votes { continue; }
         // Every weight is ≥ 1, so a window's sum peaks at the last anchor of a key group.
-        let group_end = hi + 1 == anchors.len() || anchors[hi + 1].key != anchors[hi].key;
-        if group_end && sum >= min_votes { wins.push((sum, lo, hi)); }
+        if hi + 1 < anchors.len() && anchors[hi + 1].key == anchors[hi].key { continue; }
+        while anchors[hi].key - anchors[lo].key > VOTE_BAND as u64 { lo += 1; }
+        wins.push((sum, lo, hi));
     }
     wins.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
     let mut picked: Vec<(u32, usize, usize)> = Vec::new();
@@ -377,7 +388,7 @@ pub(crate) fn chain_score(win: &[Anchor]) -> f64 {
 /// the finer level. Floor blocks are short, so their parse depends on little context
 /// and one copy's support exceeds another's only where the read matches it better.
 pub(crate) fn floor_support(syncmers: &[SyncmerLight], index: &GIndex, k: usize,
-                            max_occ: usize, max_occ_l1: usize, cands: &[(u8, i64)]) -> Vec<u64> {
+                            max_occ: usize, max_occ_l1: usize, cands: &[(u32, i64)]) -> Vec<u64> {
     let mut sup = vec![0u64; cands.len()];
     if cands.is_empty() { return sup; }
     let top = index.max_level().min(max_lvl());
@@ -413,9 +424,9 @@ mod tests {
 
     /// The voting as written before anchors carried a packed key: comparison
     /// sort on (chr, diagonal) and two full window scans.
-    fn vote_reference(mut anchors: Vec<(u8, u32, u32, u32)>) -> (Option<(u8, i64, u32)>, u32) {
-        let diag = |a: &(u8, u32, u32, u32)| a.2 as i64 - a.1 as i64;
-        let window = |v: &[(u8, u32, u32, u32)]| {
+    fn vote_reference(mut anchors: Vec<(u32, u32, u32, u32)>) -> (Option<(u32, i64, u32)>, u32) {
+        let diag = |a: &(u32, u32, u32, u32)| a.2 as i64 - a.1 as i64;
+        let window = |v: &[(u32, u32, u32, u32)]| {
             let (mut best_sum, mut best_lo, mut best_hi) = (0u32, 0usize, 0usize);
             let (mut lo, mut sum) = (0usize, 0u32);
             for hi in 0..v.len() {
@@ -447,7 +458,7 @@ mod tests {
 
     /// vote_locus (packed keys, radix sort, reused window sums) must agree with
     /// the reference exactly: clustered diagonals with many equal keys, several
-    /// chromosomes (incl. 0 and 255), extreme positions, both sort paths, and
+    /// chromosomes (incl. 0 and 2³⁰ − 1), extreme positions, both sort paths, and
     /// weights large enough to saturate the window sums.
     #[test]
     fn vote_matches_reference() {
@@ -455,10 +466,10 @@ mod tests {
         let mut buf = VoteBuf::default();
         for iter in 0..3000 {
             let n = match iter % 4 { 0 => rng.next() % 40, 1 => rng.next() % 600, _ => rng.next() % 4000 } as usize;
-            let chrs = [0u8, 1, 2, 7, 254, 255];
+            let chrs = [0u32, 1, 2, 7, 255, (1 << 30) - 1];
             let n_chr = 1 + (rng.next() % 6) as usize;
             let n_centres = 1 + (rng.next() % 12) as usize;
-            let centres: Vec<(u8, i64)> = (0..n_centres).map(|_| {
+            let centres: Vec<(u32, i64)> = (0..n_centres).map(|_| {
                 let c = chrs[(rng.next() % n_chr as u64) as usize];
                 let d = match rng.next() % 4 {
                     0 => -(u32::MAX as i64) + (rng.next() % 2000) as i64,   // r_pos 0, q_pos huge
@@ -468,7 +479,7 @@ mod tests {
                 (c, d)
             }).collect();
             let saturate = iter % 10 == 0;
-            let mut raw: Vec<(u8, u32, u32, u32)> = Vec::with_capacity(n);
+            let mut raw: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(n);
             for _ in 0..n {
                 let (c, d) = centres[(rng.next() % n_centres as u64) as usize];
                 let d = d + (rng.next() % 1500) as i64 - 750;   // within ±3 bands
@@ -491,7 +502,7 @@ mod tests {
             assert_eq!(vote_locus(&mut anchors, &mut buf), vote_reference(raw), "iter {iter}");
             // The near-tie candidates start with vote_locus's own locus.
             if let (Some((chr, off, votes)), false) = (vote_locus(&mut anchors, &mut buf).0, saturate) {
-                let c = close_candidates(&anchors, votes, 4);
+                let c = close_candidates(&anchors, buf.sums(), votes, 4);
                 assert_eq!((c[0].chr, c[0].off, c[0].votes), (chr, off, votes), "iter {iter}");
             }
         }
@@ -509,13 +520,13 @@ mod tests {
         let (top, second) = vote_locus(&mut a, &mut buf);
         let (chr, off, votes) = top.unwrap();
         assert_eq!((votes, second), (100, 100));
-        let c = close_candidates(&a, 95, 8);
+        let c = close_candidates(&a, buf.sums(), 95, 8);
         assert_eq!(c.len(), 2);
         assert_eq!((c[0].chr, c[0].off, c[0].votes), (chr, off, votes));
         assert_eq!((c[1].chr, c[1].votes), (2, 100));
         assert_eq!((c[0].q_span, c[1].q_span), (900, 900));
-        assert_eq!(close_candidates(&a, 50, 8).iter().find(|x| x.chr == 3).map(|x| x.q_span), Some(400));
-        assert!(close_candidates(&a, 101, 8).is_empty());
+        assert_eq!(close_candidates(&a, buf.sums(), 50, 8).iter().find(|x| x.chr == 3).map(|x| x.q_span), Some(400));
+        assert!(close_candidates(&a, buf.sums(), 101, 8).is_empty());
     }
 
     /// Equal votes, but one copy's anchors shift diagonal by 7 bp halfway (an indel
