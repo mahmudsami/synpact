@@ -46,7 +46,7 @@ synpact --map reads.fq.gz genome.idx -o out.paf --preset accurate --threads 8
 |--------|---------|-----|
 | `fast` | `--max-level 6 --min-level 3 --place-ties` | coarse levels only: fast, few confident errors; exact ties reported at MAPQ 0 |
 | `accurate` | `--max-level 5 --min-level 2 --mapq0-margin 0.05 --span-switch 0.3,1.1` | one level finer; near-ties reported at MAPQ 0, and a read that a longer locus explains better than the vote-best is placed there |
-| `optimized` | `--preset accurate --k 27 --s 24` | accurate with longer, denser syncmers (k 27, density 1/4): fewest wrong reads; about 2.4× the index (human 3.2 GB) and 3× the mapping time of `accurate` |
+| `optimized` | `--preset accurate --k 27 --s 24` | accurate with longer, denser syncmers (k 27, density 1/4): fewest wrong reads; about 2.5× the index (human 2.3 GB) and 3× the mapping time of `accurate` |
 
 A preset only fills options that are not on the command line, so an explicit flag
 overrides it (e.g. `--preset accurate --span-switch 0.3,1.25`). It also sets the
